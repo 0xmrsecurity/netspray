@@ -1,32 +1,79 @@
 #!/bin/bash
-#                           NetSpray v1.0                                      
-#            NetExec Password/Hash Spraying Automation Tool                   
+#                           NetSpray v2.dev
+#            NetExec Password/Hash Spraying Automation Tool
 # Author: 0xmr
 # Purpose: Spray credentials across multiple protocols and targets
-# Usage:  NetSpray <protocols|all> <targets> -u <user> [-p pass | -H hash]
+# Usage:  NetSpray <protocols|all> <targets> -u <user> [-p pass | -H hash | -k | --use-kcache | --pfx-cert cert.pfx [--pfx-pass pass]] [OPTIONS]
 
 # HELP & USAGE
 show_usage() {
-    echo "Usage: $0 <protocols|all> <targets> -u <username> [-p <password> | -H <hash>] [OPTIONS]"
+    echo "Usage: $0 <protocols|all> <targets> -u <username> [AUTH] [OPTIONS]"
     echo ""
     echo "Required:"
-    echo "  protocols          Protocols to test: smb,ldap,winrm,rdp,mssql,ssh or 'all'"
+    echo "  protocols          Protocols to test: smb,ldap,winrm,rdp,mssql,ssh,nfs,ftp or 'all'"
     echo "  targets            IP address, IP range, or file with targets (one per line)"
-    echo "  -u USERNAME        Username to spray"
+    echo "  -u USERNAME        Username to spray (optional with --use-kcache)"
     echo ""
     echo "Authentication (choose one):"
     echo "  -p PASSWORD        Single password to spray"
     echo "  -H HASH            NTLM hash for pass-the-hash"
+    echo "  -k, --kerberos     Use Kerberos authentication"
+    echo "  --use-kcache       Use Kerberos authentication from a ccache file (KRB5CCNAME)"
+    echo "  --pfx-cert FILE    Use a PFX certificate for authentication"
+    echo "  --pfx-pass PASS    Password for the PFX certificate"
     echo ""
     echo "Optional:"
+    echo "  --local-auth             Authenticate locally to each target"
+    echo "  --unpac                  UnPAC the hash (smb only, requires --pfx-cert)"
     echo "  --continue-on-success    Keep spraying after finding valid creds"
     echo "  --no-bruteforce          Avoid bruteforce mode (safer, slower)"
     echo ""
+    echo "Protocol support:"
+    echo "  -H (NTLM hash)       : smb, ldap, winrm, rdp, mssql"
+    echo "  -k / --use-kcache    : smb, ldap, rdp, mssql"
+    echo "  --pfx-cert           : smb, ldap, winrm, rdp, mssql"
+    echo "  --local-auth         : smb, winrm, rdp, mssql (ignored for others)"
+    echo "  --unpac              : smb only (ignored for others)"
+    echo "  Protocols that cannot use the chosen authentication method are skipped."
+    echo ""
     echo "Examples:"
     echo "  NetSpray smb 10.10.10.10 -u admin -p P@ssword123!"
-    echo "  NetSpray all targets.txt -u admin -p   P@ssword123!"
+    echo "  NetSpray all targets.txt -u admin -p P@ssword123!"
     echo "  NetSpray smb,winrm 192.168.1.10 -u admin -H aad3b435b51404ee:8846f7eaeexxxxx7ad06bdd830b7586c"
-    exit 0
+    echo "  NetSpray smb 10.10.10.10 -u administrator -p P@ssword123! --local-auth"
+    echo "  NetSpray ldap dc01.corp.local -u admin --use-kcache --continue-on-success"
+    echo "  NetSpray smb,winrm,rdp 10.10.10.10 -u admin --pfx-cert user.pfx --pfx-pass 'PFX_PASS' --unpac"
+    exit "${1:-0}"
+}
+
+# Helper: make sure a flag received its value
+require_value() {
+    if [ -z "$2" ]; then
+        echo "[-] Error: $1 requires a value"
+        exit 1
+    fi
+}
+
+# Helper: strip surrounding whitespace and Windows CR from a value
+trim_whitespace() {
+    local value="$1"
+    value="${value%$'\r'}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+# Helper: check whether a protocol supports a given feature
+protocol_supports() {
+    local proto="$1"
+    shift
+    local allowed
+    for allowed in "$@"; do
+        if [ "$proto" = "$allowed" ]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 #------ ARGUMENT VALIDATION
@@ -36,11 +83,11 @@ if [[ "$1" == "-h" || "$1" == "--help" || "$#" -eq 0 ]]; then
     show_usage
 fi
 
-# Need at least 4 arguments
-if [ "$#" -lt 4 ]; then
+# Need at least 3 arguments (3rd can be --use-kcache without -u)
+if [ "$#" -lt 3 ]; then
     echo "[-] Error: Not enough arguments"
     echo ""
-    show_usage
+    show_usage 1
 fi
 
 #-------- PARSE ARGUMENTS
@@ -54,23 +101,69 @@ shift 2
 USERNAME=""
 PASSWORD=""
 HASH=""
+KERBEROS_FLAG=""
+USE_KCACHE_FLAG=""
+LOCAL_AUTH_FLAG=""
+PFX_CERT=""
+PFX_PASS=""
+UNPAC_FLAG=""
 CONTINUE_FLAG=""
 NOBRUTE_FLAG=""
 
 # Parse optional flags
 while [[ $# -gt 0 ]]; do
     case $1 in
+        -h|--help)
+            show_usage
+            ;;
         -u)
+            require_value "$1" "${2:-}"
             USERNAME="$2"
             shift 2
             ;;
         -p)
+            require_value "$1" "${2:-}"
             PASSWORD="$2"
             shift 2
             ;;
         -H)
+            require_value "$1" "${2:-}"
             HASH="$2"
             shift 2
+            ;;
+        -k|--kerberos)
+            KERBEROS_FLAG="-k"
+            shift
+            ;;
+        --use-kcache)
+            USE_KCACHE_FLAG="--use-kcache"
+            shift
+            ;;
+        --local-auth)
+            LOCAL_AUTH_FLAG="--local-auth"
+            shift
+            ;;
+        --pfx-cert)
+            require_value "$1" "${2:-}"
+            PFX_CERT="$2"
+            shift 2
+            ;;
+        --pfx-cert=*)
+            PFX_CERT="${1#*=}"
+            shift
+            ;;
+        --pfx-pass)
+            require_value "$1" "${2:-}"
+            PFX_PASS="$2"
+            shift 2
+            ;;
+        --pfx-pass=*)
+            PFX_PASS="${1#*=}"
+            shift
+            ;;
+        --unpac)
+            UNPAC_FLAG="--unpac"
+            shift
             ;;
         --continue-on-success)
             CONTINUE_FLAG="--continue-on-success"
@@ -82,22 +175,32 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "[-] Unknown option: $1"
-            show_usage
+            show_usage 1
             ;;
     esac
 done
 
 #-------- VALIDATION CHECKS
 
-# Check username is provided
-if [ -z "$USERNAME" ]; then
-    echo "[-] Error: Username (-u) is required"
+# Check certificate options
+if [ -n "$PFX_PASS" ] && [ -z "$PFX_CERT" ]; then
+    echo "[-] Error: --pfx-pass requires --pfx-cert"
+    exit 1
+fi
+
+if [ -n "$UNPAC_FLAG" ] && [ -z "$PFX_CERT" ]; then
+    echo "[-] Error: --unpac requires --pfx-cert"
+    exit 1
+fi
+
+if [ -n "$PFX_CERT" ] && [ ! -f "$PFX_CERT" ]; then
+    echo "[-] Error: PFX certificate not found: $PFX_CERT"
     exit 1
 fi
 
 # Check at least one auth method provided
-if [ -z "$PASSWORD" ] && [ -z "$HASH" ]; then
-    echo "[-] Error: Must provide either -p (password) or -H (hash)"
+if [ -z "$PASSWORD" ] && [ -z "$HASH" ] && [ -z "$KERBEROS_FLAG" ] && [ -z "$USE_KCACHE_FLAG" ] && [ -z "$PFX_CERT" ]; then
+    echo "[-] Error: Must provide an authentication method: -p, -H, -k, --use-kcache or --pfx-cert"
     exit 1
 fi
 
@@ -107,8 +210,39 @@ if [ -n "$PASSWORD" ] && [ -n "$HASH" ]; then
     exit 1
 fi
 
-# Check if NetExec is installed
-if ! command -v nxc &> /dev/null; then
+# Check username is provided (optional when using a Kerberos ccache)
+if [ -z "$USERNAME" ] && [ -z "$USE_KCACHE_FLAG" ]; then
+    echo "[-] Error: Username (-u) is required (optional with --use-kcache)"
+    exit 1
+fi
+
+# Check ccache prerequisites
+if [ -n "$USE_KCACHE_FLAG" ] && [ -z "${KRB5CCNAME:-}" ]; then
+    echo "[-] Error: --use-kcache requires the KRB5CCNAME environment variable to be set"
+    exit 1
+fi
+
+if [ -n "$KERBEROS_FLAG" ] && [ -z "$PASSWORD" ] && [ -z "$HASH" ] && [ -z "$USE_KCACHE_FLAG" ] && [ -z "$PFX_CERT" ] && [ -z "${KRB5CCNAME:-}" ]; then
+    echo "[-] Error: -k without -p/-H requires the KRB5CCNAME environment variable to be set"
+    exit 1
+fi
+
+# Kerberos and local auth cannot be combined
+if [ -n "$LOCAL_AUTH_FLAG" ] && { [ -n "$KERBEROS_FLAG" ] || [ -n "$USE_KCACHE_FLAG" ] || [ -n "$PFX_CERT" ]; }; then
+    echo "[-] Error: --local-auth cannot be combined with Kerberos or certificate authentication"
+    exit 1
+fi
+
+# Check if NetExec is installed (nxc / netexec / NetExec)
+NXC_BIN=""
+for CANDIDATE in nxc netexec NetExec; do
+    if command -v "$CANDIDATE" &> /dev/null; then
+        NXC_BIN="$CANDIDATE"
+        break
+    fi
+done
+
+if [ -z "$NXC_BIN" ]; then
     echo "[-] Error: NetExec (nxc) is not installed"
     echo "[*] Install with: sudo apt install netexec -y"
     exit 1
@@ -116,67 +250,186 @@ fi
 
 #-------- PROTOCOL SETUP
 
+SUPPORTED_PROTOCOLS=(smb ldap winrm rdp mssql ssh nfs ftp)
+
+# Feature support by protocol (based on NetExec's protocol implementations)
+HASH_PROTOCOLS=(smb ldap winrm rdp mssql)
+KERBEROS_PROTOCOLS=(smb ldap rdp mssql)
+CERT_PROTOCOLS=(smb ldap winrm rdp mssql)
+LOCAL_AUTH_PROTOCOLS=(smb winrm rdp mssql)
+UNPAC_PROTOCOLS=(smb)
+
 # Handle 'all' protocols or parse comma-separated list
-# Order: smb → winrm → rdp → mssql → ssh → ldap
-if [ "$PROTOCOLS_INPUT" = "all" ]; then
-    PROTOCOL_LIST=(smb winrm rdp mssql ssh ldap)
+# Order: smb → ldap → winrm → rdp → mssql → ssh → nfs → ftp
+if [ "${PROTOCOLS_INPUT,,}" = "all" ]; then
+    PROTOCOL_LIST=("${SUPPORTED_PROTOCOLS[@]}")
 else
-    IFS=',' read -ra PROTOCOL_LIST <<< "$PROTOCOLS_INPUT"
+    IFS=',' read -ra RAW_PROTOCOLS <<< "$PROTOCOLS_INPUT"
+    PROTOCOL_LIST=()
+
+    for RAW_PROTOCOL in "${RAW_PROTOCOLS[@]}"; do
+        PROTOCOL="$(trim_whitespace "$RAW_PROTOCOL")"
+        PROTOCOL="${PROTOCOL,,}"
+        [ -z "$PROTOCOL" ] && continue
+
+        if ! protocol_supports "$PROTOCOL" "${SUPPORTED_PROTOCOLS[@]}"; then
+            echo "[-] Error: Unsupported protocol: '$PROTOCOL'"
+            echo "[*] Supported protocols: ${SUPPORTED_PROTOCOLS[*]}"
+            exit 1
+        fi
+
+        # Skip duplicates while preserving order
+        if ! protocol_supports "$PROTOCOL" "${PROTOCOL_LIST[@]}"; then
+            PROTOCOL_LIST+=("$PROTOCOL")
+        fi
+    done
+
+    if [ "${#PROTOCOL_LIST[@]}" -eq 0 ]; then
+        echo "[-] Error: No protocols specified"
+        exit 1
+    fi
+fi
+
+# Skip protocols that cannot use the selected authentication method
+EFFECTIVE_PROTOCOLS=()
+SKIPPED_PROTOCOLS=()
+
+for PROTOCOL in "${PROTOCOL_LIST[@]}"; do
+    SKIP_REASON=""
+
+    if [ -n "$HASH" ] && ! protocol_supports "$PROTOCOL" "${HASH_PROTOCOLS[@]}"; then
+        SKIP_REASON="NTLM hash authentication (-H) is not supported"
+    elif [ -n "$KERBEROS_FLAG" ] && ! protocol_supports "$PROTOCOL" "${KERBEROS_PROTOCOLS[@]}"; then
+        SKIP_REASON="Kerberos authentication (-k) is not supported"
+    elif [ -n "$USE_KCACHE_FLAG" ] && ! protocol_supports "$PROTOCOL" "${KERBEROS_PROTOCOLS[@]}"; then
+        SKIP_REASON="Kerberos ccache authentication (--use-kcache) is not supported"
+    elif [ -n "$PFX_CERT" ] && ! protocol_supports "$PROTOCOL" "${CERT_PROTOCOLS[@]}"; then
+        SKIP_REASON="certificate authentication (--pfx-cert) is not supported"
+    fi
+
+    if [ -n "$SKIP_REASON" ]; then
+        SKIPPED_PROTOCOLS+=("$PROTOCOL: $SKIP_REASON")
+    else
+        EFFECTIVE_PROTOCOLS+=("$PROTOCOL")
+    fi
+done
+
+if [ "${#EFFECTIVE_PROTOCOLS[@]}" -eq 0 ]; then
+    echo "[-] Error: None of the selected protocols support the chosen authentication method"
+    for ENTRY in "${SKIPPED_PROTOCOLS[@]}"; do
+        echo "    [!] $ENTRY"
+    done
+    exit 1
 fi
 
 #--------- TARGET SETUP
 
-# Check if targets is a file or single IP
+# Check if targets is a file or a single target
+TARGET_LIST=()
 if [ -f "$TARGETS_INPUT" ]; then
-    mapfile -t TARGET_LIST < "$TARGETS_INPUT"
+    while IFS= read -r LINE || [ -n "$LINE" ]; do
+        LINE="$(trim_whitespace "$LINE")"
+        [ -z "$LINE" ] && continue
+        [[ "$LINE" == \#* ]] && continue
+        TARGET_LIST+=("$LINE")
+    done < "$TARGETS_INPUT"
 else
-    TARGET_LIST=("$TARGETS_INPUT")
+    LINE="$(trim_whitespace "$TARGETS_INPUT")"
+    [ -n "$LINE" ] && TARGET_LIST+=("$LINE")
+fi
+
+if [ "${#TARGET_LIST[@]}" -eq 0 ]; then
+    echo "[-] Error: No valid targets provided"
+    exit 1
 fi
 
 #--------- DISPLAY CONFIGURATION
-echo "================================================"
-echo "           NetSpray v1.0"
-echo "                 by 0xmr"
-echo "        0xmrsecurity.github.io"
-echo "================================================"
-echo "[*] Protocols : ${PROTOCOL_LIST[@]}"
+echo "           NetSpray  v2.dev"
+echo "[*] Protocols : ${EFFECTIVE_PROTOCOLS[*]}"
+if [ "${#SKIPPED_PROTOCOLS[@]}" -gt 0 ]; then
+    for ENTRY in "${SKIPPED_PROTOCOLS[@]}"; do
+        echo "[!] Skipped   : $ENTRY"
+    done
+fi
 echo "[*] Targets   : ${#TARGET_LIST[@]} target(s)"
-echo "[*] Username  : $USERNAME"
+if [ -n "$USERNAME" ]; then
+    echo "[*] Username  : $USERNAME"
+else
+    echo "[*] Username  : (from KRB5CCNAME ccache)"
+fi
 
-if [ -n "$HASH" ]; then
+if [ -n "$USE_KCACHE_FLAG" ]; then
+    echo "[*] Authentication: Kerberos (ccache)"
+elif [ -n "$PFX_CERT" ]; then
+    echo "[*] Authentication: Certificate (PFX)"
+elif [ -n "$KERBEROS_FLAG" ] && [ -n "$HASH" ]; then
+    echo "[*] Authentication: Kerberos (hash)"
+elif [ -n "$KERBEROS_FLAG" ] && [ -n "$PASSWORD" ]; then
+    echo "[*] Authentication: Kerberos (password)"
+elif [ -n "$KERBEROS_FLAG" ]; then
+    echo "[*] Authentication: Kerberos (ccache)"
+elif [ -n "$HASH" ]; then
     echo "[*] Authentication: NTLM Hash"
 else
     echo "[*] Authentication: Password"
 fi
 
+[ -n "$LOCAL_AUTH_FLAG" ] && echo "[*] Local auth: Yes"
+[ -n "$UNPAC_FLAG" ] && echo "[*] UnPAC hash: Yes (smb only)"
 [ -n "$CONTINUE_FLAG" ] && echo "[*] Continue on success: Yes"
 [ -n "$NOBRUTE_FLAG" ] && echo "[*] No bruteforce mode: Yes"
 echo "================================================"
 echo ""
 
+# Build authentication arguments once
+AUTH_ARGS=()
+[ -n "$USERNAME" ] && AUTH_ARGS+=(-u "$USERNAME")
+[ -n "$HASH" ] && AUTH_ARGS+=(-H "$HASH")
+[ -n "$PASSWORD" ] && AUTH_ARGS+=(-p "$PASSWORD")
+
 #-------- MAIN SPRAYING LOOP
-for PROTOCOL in "${PROTOCOL_LIST[@]}"; do
+for PROTOCOL in "${EFFECTIVE_PROTOCOLS[@]}"; do
     echo "────────────────────────────────────────────────"
     echo "[+] Spraying Protocol: $PROTOCOL"
     echo "────────────────────────────────────────────────"
-    
-    for TARGET in "${TARGET_LIST[@]}"; do
-        # Skip empty lines
-        [ -z "$TARGET" ] && continue
-        
-        echo "  → Target: $TARGET"
-        # Run NetExec command directly (it handles its own timeout and output)
-        if [ -n "$HASH" ]; then
-            NetExec "$PROTOCOL" "$TARGET" -u "$USERNAME" -H "$HASH" $CONTINUE_FLAG $NOBRUTE_FLAG
+
+    # Build per-protocol optional arguments
+    PROTO_EXTRA_ARGS=()
+    [ -n "$KERBEROS_FLAG" ] && PROTO_EXTRA_ARGS+=("$KERBEROS_FLAG")
+    [ -n "$USE_KCACHE_FLAG" ] && PROTO_EXTRA_ARGS+=("$USE_KCACHE_FLAG")
+    [ -n "$PFX_CERT" ] && PROTO_EXTRA_ARGS+=(--pfx-cert "$PFX_CERT")
+    [ -n "$PFX_PASS" ] && PROTO_EXTRA_ARGS+=(--pfx-pass "$PFX_PASS")
+
+    if [ -n "$LOCAL_AUTH_FLAG" ]; then
+        if protocol_supports "$PROTOCOL" "${LOCAL_AUTH_PROTOCOLS[@]}"; then
+            PROTO_EXTRA_ARGS+=("$LOCAL_AUTH_FLAG")
         else
-            NetExec "$PROTOCOL" "$TARGET" -u "$USERNAME" -p "$PASSWORD" $CONTINUE_FLAG $NOBRUTE_FLAG
+            echo "[!] --local-auth is not supported by $PROTOCOL; continuing without it"
         fi
-        
+    fi
+
+    if [ -n "$UNPAC_FLAG" ]; then
+        if protocol_supports "$PROTOCOL" "${UNPAC_PROTOCOLS[@]}"; then
+            PROTO_EXTRA_ARGS+=("$UNPAC_FLAG")
+        else
+            echo "[!] --unpac is only supported by smb; continuing without it"
+        fi
+    fi
+
+    [ -n "$CONTINUE_FLAG" ] && PROTO_EXTRA_ARGS+=("$CONTINUE_FLAG")
+    [ -n "$NOBRUTE_FLAG" ] && PROTO_EXTRA_ARGS+=("$NOBRUTE_FLAG")
+
+    for TARGET in "${TARGET_LIST[@]}"; do
+        echo "  → Target: $TARGET"
+
+        # Run NetExec command directly (it handles its own timeout and output)
+        "$NXC_BIN" "$PROTOCOL" "$TARGET" "${AUTH_ARGS[@]}" "${PROTO_EXTRA_ARGS[@]}"
+
         echo ""
     done
-    
+
     echo ""
 done
 
-# FINAL 
+# FINAL
 echo "[+] Spray Complete!"
