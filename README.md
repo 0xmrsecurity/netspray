@@ -1,7 +1,7 @@
 # NetSpray
-**`v2.dev`** — NetExec credential spraying, minus the typing.
+**`v2.dev`** — NetExec credential spraying over Multiple Protocals.
 
-One script. Eight protocols. Password, hash, Kerberos, ccache, certs.
+One script. Eight protocols.  Auth:- `Password, hash, Kerberos, ccache, certs`.
 
 <img width="1199" height="512" alt="NetSpray" src="https://github.com/0xmrsecurity/NetExec-Stuff/blob/main/NetSpray.png" />
 
